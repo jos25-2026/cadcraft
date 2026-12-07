@@ -405,6 +405,11 @@ fn run_ui_command_inner(app: &mut CadApp, id: &str, params: &Value) -> Option<Re
             app.ui.dialog = Some("contour".into());
             Ok(Value::Null)
         }
+        // Lines already selected: the Breaklines dialog; nothing selected: the command asks for the lines.
+        "breakline" | "breaklines" | "terrainbreakline" if params.is_null() && app.session.state().is_ok() && !app.session.selection().is_empty() => {
+            app.ui.dialog = Some("breakline".into());
+            Ok(Value::Null)
+        }
         // Typed or from an icon (no parameters): the survey dialogs; JSON calls run the command.
         "importpoints" | "ptimport" | "importsurvey" if params.is_null() && app.session.state().is_ok() => {
             app.ui.dialog = Some("importpoints".into());

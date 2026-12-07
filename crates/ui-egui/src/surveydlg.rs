@@ -1484,9 +1484,84 @@ pub fn roadsection(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
     );
 }
 
+// ---- Breaklines ----
+
+#[derive(Clone, Default)]
+struct BreakForm {
+    /// 0: keep the lines' own elevations, 1: one elevation for all, 2: take them from the surface.
+    mode: u8,
+    elevation: String,
+}
+
+/// The `breakline` parameters for the form and the selected lines, or the name of the bad field.
+fn break_params(f: &BreakForm, handles: &[String]) -> Result<Value, &'static str> {
+    let mut m = Map::new();
+    m.insert("handles".into(), json!(handles));
+    match f.mode {
+        1 => {
+            let z = f.elevation.trim().parse::<f64>().ok().filter(|v| v.is_finite()).ok_or("Elevation")?;
+            m.insert("elevation".into(), json!(z));
+        }
+        2 => {
+            m.insert("drape".into(), json!(true));
+        }
+        _ => {}
+    }
+    Ok(Value::Object(m))
+}
+
+/// Mark the selected lines as breaklines: the ground bends along them, and TIN and Contours keep
+/// triangle edges on them.
+pub fn breakline(app: &mut CadApp, ctx: &egui::Context, open: &mut bool) {
+    let handles: Vec<String> = app.session.selection().iter().map(|h| h.hex()).collect();
+    shell::<BreakForm>(
+        app,
+        ctx,
+        open,
+        "breakline_dialog",
+        crate::tl!("Breaklines"),
+        |ui, f| {
+            ui.label(crate::tl!("Selected lines"));
+            ui.label(handles.len().to_string());
+            ui.end_row();
+            ui.label(crate::tl!("Elevations"));
+            ui.vertical(|ui| {
+                ui.radio_value(&mut f.mode, 0, crate::tl!("Keep the lines' own elevations"));
+                ui.radio_value(&mut f.mode, 1, crate::tl!("One elevation for all"));
+                ui.radio_value(&mut f.mode, 2, crate::tl!("Take them from the surface"));
+            });
+            ui.end_row();
+            ui.label(crate::tl!("Elevation"));
+            ui.add_enabled(f.mode == 1, egui::TextEdit::singleline(&mut f.elevation).desired_width(140.0));
+            ui.end_row();
+        },
+        |_, _| {},
+        |app, f| {
+            let p = break_params(f, &handles).map_err(|field| format!("{}: {}", crate::i18n::t(field), crate::tl!("enter a number")))?;
+            app.run("breakline", p)?;
+            Ok(())
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn breakline_form_gives_the_elevation_mode_and_names_bad_fields() {
+        let hs = vec!["1A".to_string()];
+        let own = break_params(&BreakForm::default(), &hs).unwrap_or_default();
+        assert!(own.get("elevation").is_none() && own.get("drape").is_none() && own["handles"] == json!(["1A"]));
+        let fixed = BreakForm { mode: 1, elevation: "12.5".into() };
+        assert_eq!(break_params(&fixed, &hs).unwrap_or_default()["elevation"], json!(12.5));
+        for bad in ["", "abc", "NaN", "inf"] {
+            let f = BreakForm { mode: 1, elevation: bad.into() };
+            assert_eq!(break_params(&f, &hs), Err("Elevation"), "{bad}");
+        }
+        let draped = BreakForm { mode: 2, elevation: "ignored".into() };
+        assert_eq!(break_params(&draped, &hs).unwrap_or_default()["drape"], json!(true));
+    }
 
     #[test]
     fn the_profile_and_road_forms_give_their_parameters() {

@@ -8,7 +8,7 @@ use cadcraft_color::Color;
 use cadcraft_doc::{Common, EntityKind, Face3d, HAlign, Handle, Lineweight, LwPolyline, VAlign};
 use cadcraft_geom::{PolyVertex, Vec2, Vec3};
 use serde_json::{Value, json};
-use spade::{DelaunayTriangulation, HasPosition, Point2, Triangulation};
+use spade::{ConstrainedDelaunayTriangulation, DelaunayTriangulation, HasPosition, Point2, Triangulation};
 
 use super::draw::make_text;
 use super::*;
@@ -21,6 +21,11 @@ const MAX_TRIANGLES: usize = 1_500_000;
 const MAX_SEGMENTS: usize = 4_000_000;
 /// Largest coordinate magnitude accepted.
 const MAX_COORD: f64 = 1.0e12;
+/// The layer whose lines the TIN follows as breaklines.
+const BREAKLINE_LAYER: &str = "BREAKLINE";
+/// Most breaklines and breakline vertices one command uses.
+const MAX_CHAINS: usize = 100_000;
+const MAX_CHAIN_VERTICES: usize = 1_000_000;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -29,7 +34,8 @@ pub fn specs() -> Vec<CommandSpec> {
             .menu(&["Tools", "Terrain", "Create TIN Surface..."])
             .params(
                 "{handles?: [POINT objects] (default: every point in the drawing), maxEdge?: drop triangles with a longer side \
-                 (the empty spans over gaps and outside the survey), layer?: \"TIN\"} → 3DFACE triangles",
+                 (the empty spans over gaps and outside the survey), layer?: \"TIN\", \
+                 breaklines?: [handles] (default: every line on the BREAKLINE layer; false: ignore breaklines)} → 3DFACE triangles",
             )
             .interactive(|_| Ok(Box::new(TinM::default()))),
         CommandSpec::new("contour", "Contours...", run_contour)
@@ -41,6 +47,16 @@ pub fn specs() -> Vec<CommandSpec> {
                  built from the points), layerPrefix?: \"CONTOUR\"}",
             )
             .interactive(|_| Ok(Box::new(ContourM::default()))),
+        CommandSpec::new("breakline", "Breaklines...", run_breakline)
+            .alias(&["breaklines", "terrainbreakline"])
+            .menu(&["Tools", "Terrain", "Breaklines..."])
+            .params(
+                "{handles: [LINE, POLYLINE or 3D POLYLINE objects] (the ridges, ditches, road edges and other lines the ground bends along), \
+                 elevation?: give every vertex this elevation (the lines become 3D polylines), drape?: take each vertex's elevation from the \
+                 current surface (the lines become 3D polylines), layer?: \"BREAKLINE\"} → moves the lines to the breakline layer; TIN and \
+                 CONTOUR then keep every triangle edge along them",
+            )
+            .interactive(|_| Ok(Box::new(BreaklineM::default()))),
     ]
 }
 
@@ -83,19 +99,110 @@ fn gather_points(s: &Session, handles: &[Handle]) -> Result<Vec<Vec3>> {
     Ok(out)
 }
 
-/// Delaunay triangles of the points (the first of points sharing a position wins).
-fn triangulate(points: &[Vec3], max_edge: Option<f64>) -> Result<Vec<[Vec3; 3]>> {
-    if points.len() < 3 {
-        return Err(bad("tin", "at least 3 points are needed (import survey points first)"));
+/// What a breakline-aware triangulation did with the lines it was given.
+#[derive(Default, Clone, Copy)]
+struct BreakStats {
+    /// Breakline segments the triangulation now follows.
+    followed: usize,
+    /// Segments left out because they cross another breakline.
+    crossing: usize,
+}
+
+/// The vertex chains of lines in the drawing: the given handles, else every line on the breakline
+/// layer. LINE, POLYLINE (at its elevation, arcs as chords) and 3D POLYLINE are read; anything
+/// else is ignored. Non-finite or enormous coordinates are skipped.
+fn gather_breaklines(s: &Session, handles: Option<&[Handle]>) -> Result<Vec<Vec<Vec3>>> {
+    let d = s.doc()?;
+    let mut out: Vec<Vec<Vec3>> = Vec::new();
+    let mut total = 0usize;
+    let mut take = |e: &cadcraft_doc::Entity| {
+        if let Some(chain) = chain_of(&e.kind) {
+            total += chain.len();
+            out.push(chain);
+        }
+    };
+    match handles {
+        Some(hs) => hs.iter().filter_map(|h| d.entity(*h)).for_each(|e| take(e)),
+        None => d.model.iter().filter(|e| e.common.layer.eq_ignore_ascii_case(BREAKLINE_LAYER)).for_each(|e| take(e)),
     }
-    let verts: Vec<Vtx> = points.iter().map(|p| Vtx { x: p.x, y: p.y, z: p.z }).collect();
-    let t = DelaunayTriangulation::<Vtx>::bulk_load(verts).map_err(|e| bad("tin", format!("cannot triangulate: {e}")))?;
+    if out.len() > MAX_CHAINS || total > MAX_CHAIN_VERTICES {
+        return Err(bad("tin", "too many breaklines: select fewer"));
+    }
+    Ok(out)
+}
+
+/// The vertices of a line-like entity (closed polylines repeat the first vertex), if it has two or
+/// more finite ones.
+fn chain_of(k: &EntityKind) -> Option<Vec<Vec3>> {
+    let mut v: Vec<Vec3> = match k {
+        EntityKind::Line(l) => vec![l.a, l.b],
+        EntityKind::LwPolyline(p) => {
+            let mut v: Vec<Vec3> = p.vertices.iter().map(|q| Vec3::new(q.p.x, q.p.y, p.elevation)).collect();
+            if p.closed
+                && let Some(f) = v.first().copied()
+            {
+                v.push(f);
+            }
+            v
+        }
+        EntityKind::Polyline3d(p) => {
+            let mut v = p.points.clone();
+            if p.closed
+                && let Some(f) = v.first().copied()
+            {
+                v.push(f);
+            }
+            v
+        }
+        _ => return None,
+    };
+    v.retain(finite3);
+    (v.len() >= 2).then_some(v)
+}
+
+/// Delaunay triangles of the points, with every segment of the breaklines kept as a triangle edge
+/// (a constrained triangulation). A breakline vertex's elevation replaces that of a survey point
+/// at the same position. Breaklines are also surface points, so a line outside the survey extends
+/// it. A segment that crosses another breakline is left out and counted.
+fn triangulate_with(points: &[Vec3], chains: &[Vec<Vec3>], max_edge: Option<f64>) -> Result<(Vec<[Vec3; 3]>, BreakStats)> {
+    let mut stats = BreakStats::default();
+    let faces: Vec<[Vec3; 3]> = if chains.is_empty() {
+        if points.len() < 3 {
+            return Err(bad("tin", "at least 3 points are needed (import survey points first)"));
+        }
+        let verts: Vec<Vtx> = points.iter().map(|p| Vtx { x: p.x, y: p.y, z: p.z }).collect();
+        let t = DelaunayTriangulation::<Vtx>::bulk_load(verts).map_err(|e| bad("tin", format!("cannot triangulate: {e}")))?;
+        t.inner_faces().map(|f| f.vertices().map(|v| Vec3::new(v.data().x, v.data().y, v.data().z))).collect()
+    } else {
+        let mut t = ConstrainedDelaunayTriangulation::<Vtx>::new();
+        for p in points {
+            t.insert(Vtx { x: p.x, y: p.y, z: p.z }).map_err(|e| bad("tin", format!("cannot triangulate: {e}")))?;
+        }
+        for chain in chains {
+            let mut prev = None;
+            for p in chain {
+                let h = t.insert(Vtx { x: p.x, y: p.y, z: p.z }).map_err(|e| bad("tin", format!("cannot triangulate: {e}")))?;
+                t.vertex_data_mut(h).z = p.z;
+                if let Some(q) = prev
+                    && q != h
+                {
+                    if t.can_add_constraint(q, h) {
+                        t.add_constraint(q, h);
+                        stats.followed += 1;
+                    } else {
+                        stats.crossing += 1;
+                    }
+                }
+                prev = Some(h);
+            }
+        }
+        if t.num_vertices() < 3 {
+            return Err(bad("tin", "at least 3 points are needed (import survey points first)"));
+        }
+        t.inner_faces().map(|f| f.vertices().map(|v| Vec3::new(v.data().x, v.data().y, v.data().z))).collect()
+    };
     let mut out = Vec::new();
-    for f in t.inner_faces() {
-        let [a, b, c] = f.vertices().map(|v| {
-            let d = v.data();
-            Vec3::new(d.x, d.y, d.z)
-        });
+    for [a, b, c] in faces {
         if let Some(m) = max_edge {
             let long = [(a, b), (b, c), (c, a)].iter().any(|(p, q)| (p.x - q.x).hypot(p.y - q.y) > m);
             if long {
@@ -110,7 +217,7 @@ fn triangulate(points: &[Vec3], max_edge: Option<f64>) -> Result<Vec<[Vec3; 3]>>
     if out.is_empty() {
         return Err(bad("tin", "no triangles: the points are in a line, or `maxEdge` is smaller than their spacing"));
     }
-    Ok(out)
+    Ok((out, stats))
 }
 
 /// The surface's triangles: the given 3DFACE objects, those on the TIN layer, or a TIN built
@@ -139,13 +246,21 @@ pub(super) fn surface(s: &Session, handles: &[Handle], layer: &str) -> Result<Ve
     }
     if tris.is_empty() {
         let pts = gather_points(s, &[])?;
-        return triangulate(&pts, None).map_err(|_| bad("contour", "no surface: create a TIN first, or import survey points"));
+        let chains = gather_breaklines(s, None)?;
+        return triangulate_with(&pts, &chains, None)
+            .map(|(t, _)| t)
+            .map_err(|_| bad("contour", "no surface: create a TIN first, or import survey points"));
     }
     Ok(tris)
 }
 
 pub(super) fn handles_param(p: &Value) -> Vec<Handle> {
     p.get("handles").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().and_then(Handle::parse_hex)).collect()).unwrap_or_default()
+}
+
+/// The handles listed under `key` (strings that are not handles are skipped).
+fn handle_list(p: &Value, key: &str) -> Vec<Handle> {
+    p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().and_then(Handle::parse_hex)).collect()).unwrap_or_default()
 }
 
 pub(super) fn layer_name(cmd: &str, raw: &str) -> Result<String> {
@@ -161,7 +276,12 @@ fn run_tin(s: &mut Session, p: &Value) -> Result<Value> {
     let max_edge = size_param("tin", p, "maxEdge", false)?;
     let layer = layer_name("tin", str_param(p, "layer").unwrap_or("TIN"))?;
     let points = gather_points(s, &handles)?;
-    let tris = triangulate(&points, max_edge)?;
+    let chains = match p.get("breaklines") {
+        Some(Value::Bool(false)) => Vec::new(),
+        Some(Value::Array(_)) => gather_breaklines(s, Some(&handle_list(p, "breaklines")))?,
+        _ => gather_breaklines(s, None)?,
+    };
+    let (tris, stats) = triangulate_with(&points, &chains, max_edge)?;
     let (mut zmin, mut zmax) = (f64::INFINITY, f64::NEG_INFINITY);
     for t in &tris {
         for v in t {
@@ -177,9 +297,227 @@ fn run_tin(s: &mut Session, p: &Value) -> Result<Value> {
         d.add(&space, com.clone(), EntityKind::Face3d(Face3d { corners: [*a, *b, *c, *c], hidden_edges: 0 }))?;
     }
     let flat = if zmax - zmin < 1e-9 { " (all points are at the same elevation)" } else { "" };
-    let msg = format!("TIN: {} triangles from {} points, elevation {zmin:.3} to {zmax:.3}{flat}", tris.len(), points.len());
+    let mut msg = format!("TIN: {} triangles from {} points, elevation {zmin:.3} to {zmax:.3}{flat}", tris.len(), points.len());
+    if !chains.is_empty() {
+        msg.push_str(&format!("; {} breakline segments followed", stats.followed));
+        if stats.crossing > 0 {
+            msg.push_str(&format!(", {} left out where breaklines cross", stats.crossing));
+        }
+    }
     s.echo(msg.clone());
-    Ok(json!({ "triangles": tris.len(), "points": points.len(), "zMin": zmin, "zMax": zmax, "layer": layer, "message": msg }))
+    Ok(json!({
+        "triangles": tris.len(), "points": points.len(), "zMin": zmin, "zMax": zmax, "layer": layer,
+        "breaklines": chains.len(), "breaklineSegments": stats.followed, "crossingSegments": stats.crossing, "message": msg
+    }))
+}
+
+/// Elevation lookup on a triangulated surface (a grid of cells listing the triangles that touch them).
+struct Drape<'a> {
+    tris: &'a [[Vec3; 3]],
+    min: Vec2,
+    cell: f64,
+    nx: usize,
+    ny: usize,
+    cells: Vec<Vec<u32>>,
+}
+
+impl<'a> Drape<'a> {
+    fn new(tris: &'a [[Vec3; 3]]) -> Option<Self> {
+        let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+        for v in tris.iter().flatten() {
+            lo = Vec2::new(lo.x.min(v.x), lo.y.min(v.y));
+            hi = Vec2::new(hi.x.max(v.x), hi.y.max(v.y));
+        }
+        if !(lo.x.is_finite() && lo.y.is_finite() && hi.x.is_finite() && hi.y.is_finite()) || tris.len() > u32::MAX as usize {
+            return None;
+        }
+        let per_axis = ((tris.len() as f64).sqrt().ceil()).clamp(1.0, 1024.0);
+        let cell = ((hi.x - lo.x).max(hi.y - lo.y) / per_axis).max(1e-9);
+        let nx = (((hi.x - lo.x) / cell).floor().clamp(0.0, 2048.0) as usize).saturating_add(1);
+        let ny = (((hi.y - lo.y) / cell).floor().clamp(0.0, 2048.0) as usize).saturating_add(1);
+        let mut cells = vec![Vec::new(); nx.saturating_mul(ny)];
+        let mut me = Drape { tris, min: lo, cell, nx, ny, cells: Vec::new() };
+        for (i, t) in tris.iter().enumerate() {
+            let (x0, x1) = (t[0].x.min(t[1].x).min(t[2].x), t[0].x.max(t[1].x).max(t[2].x));
+            let (y0, y1) = (t[0].y.min(t[1].y).min(t[2].y), t[0].y.max(t[1].y).max(t[2].y));
+            let (c0, c1) = (me.col(x0), me.col(x1));
+            let (r0, r1) = (me.row(y0), me.row(y1));
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    if let Some(list) = cells.get_mut(r * nx + c) {
+                        list.push(i as u32);
+                    }
+                }
+            }
+        }
+        me.cells = cells;
+        Some(me)
+    }
+    fn col(&self, x: f64) -> usize {
+        (((x - self.min.x) / self.cell).floor().clamp(0.0, 2048.0) as usize).min(self.nx.saturating_sub(1))
+    }
+    fn row(&self, y: f64) -> usize {
+        (((y - self.min.y) / self.cell).floor().clamp(0.0, 2048.0) as usize).min(self.ny.saturating_sub(1))
+    }
+    /// The surface elevation at (x, y), or None outside every triangle.
+    fn z_at(&self, x: f64, y: f64) -> Option<f64> {
+        let list = self.cells.get(self.row(y) * self.nx + self.col(x))?;
+        let eps = 1e-9;
+        for &i in list {
+            let Some([a, b, c]) = self.tris.get(i as usize) else { continue };
+            let det = (b.y - c.y) * (a.x - c.x) + (c.x - b.x) * (a.y - c.y);
+            if det.abs() < 1e-18 {
+                continue;
+            }
+            let l1 = ((b.y - c.y) * (x - c.x) + (c.x - b.x) * (y - c.y)) / det;
+            let l2 = ((c.y - a.y) * (x - c.x) + (a.x - c.x) * (y - c.y)) / det;
+            let l3 = 1.0 - l1 - l2;
+            if l1 >= -eps && l2 >= -eps && l3 >= -eps {
+                return Some(l1 * a.z + l2 * b.z + l3 * c.z);
+            }
+        }
+        None
+    }
+}
+
+/// BREAKLINE: mark lines as terrain breaklines (they move to the breakline layer), so TIN and
+/// CONTOUR keep triangle edges along them. 2D lines can be given an elevation or draped on the
+/// current surface; 3D lines keep the elevations they have.
+fn run_breakline(s: &mut Session, p: &Value) -> Result<Value> {
+    let handles = handles_param(p);
+    if handles.is_empty() {
+        return Err(bad("breakline", "`handles` is required: the lines the ground bends along"));
+    }
+    let layer = layer_name("breakline", str_param(p, "layer").unwrap_or(BREAKLINE_LAYER))?;
+    let elevation = match p.get("elevation") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_f64().filter(|z| z.is_finite() && z.abs() <= MAX_COORD).ok_or_else(|| bad("breakline", "`elevation` must be a finite number"))?,
+        ),
+    };
+    let drape = bool_or(p, "drape", false);
+    if drape && elevation.is_some() {
+        return Err(bad("breakline", "give `elevation` or `drape`, not both"));
+    }
+    // The lines to mark, with the vertices they will have.
+    let mut marks: Vec<(Handle, Vec<Vec3>, bool)> = Vec::new();
+    {
+        let d = s.doc()?;
+        for h in &handles {
+            let Some(e) = d.entity(*h) else { continue };
+            if let Some(chain) = chain_of(&e.kind) {
+                let closed = matches!(&e.kind, EntityKind::LwPolyline(q) if q.closed) || matches!(&e.kind, EntityKind::Polyline3d(q) if q.closed);
+                marks.push((*h, chain, closed));
+            }
+        }
+    }
+    if marks.is_empty() {
+        return Err(bad("breakline", "select lines, polylines or 3D polylines"));
+    }
+    let total: usize = marks.iter().map(|m| m.1.len()).sum();
+    if marks.len() > MAX_CHAINS || total > MAX_CHAIN_VERTICES {
+        return Err(bad("breakline", "too many breaklines: select fewer"));
+    }
+    let rewrite = elevation.is_some() || drape;
+    if let Some(z) = elevation {
+        for m in &mut marks {
+            m.1.iter_mut().for_each(|v| v.z = z);
+        }
+    }
+    if drape {
+        let tris = surface(s, &[], "TIN").map_err(|_| bad("breakline", "no surface to drape on: import survey points or create a TIN first"))?;
+        let dr = Drape::new(&tris).ok_or_else(|| bad("breakline", "the surface is empty"))?;
+        let mut outside = 0usize;
+        for m in &mut marks {
+            for v in &mut m.1 {
+                match dr.z_at(v.x, v.y) {
+                    Some(z) => v.z = z,
+                    None => outside += 1,
+                }
+            }
+        }
+        if outside > 0 {
+            return Err(bad("breakline", format!("{outside} vertices lie outside the surface: nothing was changed")));
+        }
+    }
+    let d = s.doc_mut()?;
+    d.ensure_layer(&layer);
+    for (h, chain, closed) in &marks {
+        d.modify_entity(*h, |e| {
+            e.common.layer = layer.clone();
+            if rewrite {
+                // A closed line repeats its first vertex in the chain; the polyline closes itself.
+                let mut pts = chain.clone();
+                if *closed {
+                    pts.pop();
+                }
+                e.kind = EntityKind::Polyline3d(cadcraft_doc::Polyline3d { points: pts, closed: *closed });
+            }
+        })?;
+    }
+    let msg = format!("{} breaklines ({} vertices) on layer {layer}", marks.len(), total);
+    s.echo(msg.clone());
+    Ok(json!({ "breaklines": marks.len(), "vertices": total, "layer": layer, "message": msg }))
+}
+
+/// BREAKLINE at the command line: the lines, then an elevation for flat 2D lines.
+#[derive(Default)]
+struct BreaklineM {
+    handles: Option<Vec<Handle>>,
+}
+
+impl Interactive for BreaklineM {
+    fn name(&self) -> &'static str {
+        "BREAKLINE"
+    }
+    fn begin(&mut self, s: &mut Session) -> Result<Step> {
+        let sel = s.selection();
+        if !sel.is_empty() {
+            self.handles = Some(sel);
+            s.set_selection(Vec::new());
+        }
+        Ok(Step::Continue)
+    }
+    fn prompt(&self, _s: &Session) -> Prompt {
+        if self.handles.is_none() {
+            Prompt::new("Select the breaklines (lines, polylines or 3D polylines)", Accept::SELECT)
+        } else {
+            Prompt::new("Elevation for the lines, or D to take it from the surface (Enter: keep their own elevations)", Accept::TEXT)
+        }
+    }
+    fn input(&mut self, s: &mut Session, i: Input) -> Result<Step> {
+        let Some(handles) = self.handles.clone() else {
+            match i {
+                Input::Pick(hs) if !hs.is_empty() => self.handles = Some(hs),
+                Input::Cancel => return Ok(Step::Cancel),
+                _ => {
+                    s.echo("Select the lines the ground bends along.".to_string());
+                }
+            }
+            return Ok(Step::Continue);
+        };
+        let mut params = json!({ "handles": handles.iter().map(|h| h.hex()).collect::<Vec<_>>() });
+        match i {
+            Input::Text(t) if !t.trim().is_empty() => {
+                let t = t.trim();
+                if t.eq_ignore_ascii_case("d") || t.eq_ignore_ascii_case("drape") {
+                    params["drape"] = json!(true);
+                } else {
+                    match t.parse::<f64>().ok().filter(|v| v.is_finite() && v.abs() <= MAX_COORD) {
+                        Some(z) => params["elevation"] = json!(z),
+                        None => {
+                            s.echo("Enter an elevation, or D for the surface.".to_string());
+                            return Ok(Step::Continue);
+                        }
+                    }
+                }
+            }
+            Input::Cancel => return Ok(Step::Cancel),
+            _ => {}
+        }
+        run_breakline(s, &params)?;
+        Ok(Step::Done)
+    }
 }
 
 /// One contour: a chain of points at one elevation.

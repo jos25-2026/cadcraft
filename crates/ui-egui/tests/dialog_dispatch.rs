@@ -113,6 +113,29 @@ fn insert_menu_browses_for_an_image_and_survey_points() {
     };
     let mut app = CadApp::new(Session::new(), services);
     app.run("ui.imageattach", json!({})).unwrap();
+    // The image browses at once; Survey Points opens its dialog, which has its own Browse button.
     app.run("ui.importpoints", json!({})).unwrap();
-    assert_eq!(*asked.borrow(), vec!["image".to_string(), "points".to_string()]);
+    assert_eq!(*asked.borrow(), vec!["image".to_string()]);
+    assert_eq!(app.ui.dialog.as_deref(), Some("importpoints"));
+}
+
+#[test]
+fn breaklines_menu_opens_the_dialog_only_when_lines_are_selected() {
+    let (mut app, _) = app();
+    app.run("3dpoly", json!({ "points": [[0, 0, 1], [10, 0, 2]] })).unwrap();
+    // Nothing selected: the command asks for the lines on the command line.
+    menus::activate(&mut app, "breakline");
+    assert!(app.ui.dialog.is_none());
+    assert!(app.session.running.is_some(), "the command waits for a selection");
+    app.cmdline("*cancel*");
+    app.session.cancel();
+    // Lines selected: the dialog.
+    let h = app.session.doc().unwrap().model.iter().last().unwrap().handle;
+    app.session.set_selection(vec![h]);
+    menus::activate(&mut app, "breakline");
+    assert_eq!(app.ui.dialog.as_deref(), Some("breakline"));
+    // JSON calls never open it.
+    app.ui.dialog = None;
+    app.run("breakline", json!({ "handles": [h.hex()] })).unwrap();
+    assert!(app.ui.dialog.is_none());
 }
