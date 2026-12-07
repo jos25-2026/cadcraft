@@ -46,6 +46,7 @@ pub const DRAFTING: &[(&str, &[Tool], &[Tool])] = &[
             (Icon::OrthoImage, "ui.imageattach", "Insert Ortho Image"),
             (Icon::ImportPoints, "importpoints", "Import Survey Points"),
             (Icon::Contour, "contour", "Contours"),
+            (Icon::Breakline, "breakline", "Breaklines"),
             (Icon::Earthwork, "earthwork", "Earthwork Volumes"),
             (Icon::MapGrid, "mapgrid", "Map Grid"),
             (Icon::NorthArrow, "northarrow", "North Arrow"),

@@ -51,6 +51,7 @@ pub enum Icon {
     Region,
     Wipeout,
     Contour,
+    Breakline,
     Earthwork,
     MapGrid,
     NorthArrow,
@@ -475,6 +476,19 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, dim: bool) {
             pen.poly(&[(3.0, 17.0), (8.0, 9.0), (15.0, 8.0), (21.0, 14.0)], false, a);
             pen.poly(&[(6.0, 19.0), (10.0, 13.0), (15.0, 12.5), (19.0, 17.0)], false, b);
             pen.fill_c(12.0, 6.0, 1.5, a);
+        }
+        Breakline => {
+            // Ground facets hanging from a bold ridge line.
+            for (x0, y0, x1, y1) in
+                [(3.0, 13.0, 5.0, 20.0), (12.0, 6.0, 12.0, 20.0), (21.0, 12.0, 19.0, 20.0), (12.0, 6.0, 5.0, 20.0), (12.0, 6.0, 19.0, 20.0)]
+            {
+                pen.l(x0, y0, x1, y1);
+            }
+            pen.l(5.0, 20.0, 19.0, 20.0);
+            pen.poly(&[(3.0, 13.0), (12.0, 6.0), (21.0, 12.0)], false, a);
+            for (x, y) in [(3.0, 13.0), (12.0, 6.0), (21.0, 12.0)] {
+                pen.fill_c(x, y, 1.6, a);
+            }
         }
         RoadAlign => {
             pen.l(3.0, 19.0, 11.0, 19.0);
